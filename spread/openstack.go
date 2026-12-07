@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/net/context"
+	"gopkg.in/yaml.v2"
 )
 
 func OpenStack(p *Project, b *Backend, o *Options) Provider {
@@ -327,7 +330,7 @@ func (p *openstackProvider) findAvailabilityZone() (*nova.AvailabilityZone, erro
 func (p *openstackProvider) findSecurityGroupNames(names []string) ([]nova.SecurityGroupName, error) {
 	var secGroupNames []nova.SecurityGroupName
 
-	secGroups, err := p.networkClient.ListSecurityGroupsV2()
+	secGroups, err := p.networkClient.ListSecurityGroupsV2(neutron.ListSecurityGroupsV2Query{})
 	if err != nil {
 		return nil, fmt.Errorf("cannot retrieve security groups: %v", &openstackError{err})
 	}
@@ -751,8 +754,15 @@ func (p *openstackProvider) checkCredentials() error {
 }
 
 func (p *openstackProvider) authenticate() error {
+	// Credentials come from account/key/location or from a clouds.yaml key.
+	auth, err := resolveOpenStackAuth(p.backend.Account, p.backend.Key, p.backend.Location, p.backend.Endpoint)
+	if err != nil {
+		return err
+	}
+	endpoint := auth.url
+
 	// Only identity API v3 is currently supported
-	identityAPIVersion, err := getIdentityAPIVersion(p.backend.Endpoint)
+	identityAPIVersion, err := getIdentityAPIVersion(endpoint)
 	if err != nil {
 		return fmt.Errorf("cannot obtain the identity API version: %w", err)
 	}
@@ -760,26 +770,25 @@ func (p *openstackProvider) authenticate() error {
 		return errors.New("identity API version not supported")
 	}
 
-	// The location entry contains project/region
-	var osproj, region string
-	loc := strings.SplitN(p.backend.Location, "/", 2)
-	if len(loc) != 2 {
-		return errors.New("cannot obtain project and region from location")
-	}
-	osproj, region = loc[0], loc[1]
-
 	// Authenticate using the project credentials.
 	creds := &identity.Credentials{
-		URL:        p.backend.Endpoint, // The authentication URL
-		User:       p.backend.Account,  // The username to authenticate as
-		Secrets:    p.backend.Key,      // The authentication secret
-		Region:     region,             // The OS region
-		TenantName: osproj,             // The OS project name
-		Version:    identityAPIVersion, // The identity API version
+		URL:     endpoint,           // The authentication URL
+		Region:  auth.region,        // The OS region
+		Version: identityAPIVersion, // The identity API version
 	}
-	authClient := gooseclient.NewClient(creds, identity.AuthUserPassV3, nil)
+	switch auth.mode {
+	case identity.AuthApplicationCredentialV3:
+		// Application credentials are already scoped to a project.
+		creds.ApplicationCredentialID = auth.user
+		creds.ApplicationCredentialSecret = auth.secret
+	default:
+		creds.User = auth.user          // The username to authenticate as
+		creds.Secrets = auth.secret     // The authentication secret
+		creds.TenantName = auth.project // The OS project name
+	}
+	authClient := gooseclient.NewClient(creds, auth.mode, nil)
 	if err := authClient.Authenticate(); err != nil {
-		err = fmt.Errorf("cannot authenticate: %v", &openstackError{err})
+		return fmt.Errorf("cannot authenticate: %v", &openstackError{err})
 	}
 
 	p.region = creds.Region
@@ -828,4 +837,199 @@ func getIdentityAPIVersion(endpoint string) (int, error) {
 	}
 
 	return 0, errors.New("unsupported API version")
+}
+
+// openstackCloudsFile is the subset of the clouds.yaml format that the
+// OpenStack backend understands.
+type openstackCloudsFile struct {
+	Clouds map[string]*openstackCloud `yaml:"clouds"`
+}
+
+type openstackCloud struct {
+	AuthType   string `yaml:"auth_type"`
+	RegionName string `yaml:"region_name"`
+	Auth       struct {
+		AuthURL                     string `yaml:"auth_url"`
+		ProjectName                 string `yaml:"project_name"`
+		Username                    string `yaml:"username"`
+		Password                    string `yaml:"password"`
+		ApplicationCredentialID     string `yaml:"application_credential_id"`
+		ApplicationCredentialName   string `yaml:"application_credential_name"`
+		ApplicationCredentialSecret string `yaml:"application_credential_secret"`
+	} `yaml:"auth"`
+}
+
+// openstackAuth holds what is needed to authenticate against Keystone.
+type openstackAuth struct {
+	mode    identity.AuthMode
+	url     string // The Keystone authentication URL.
+	user    string // Username (userpass) or application credential ID.
+	secret  string // Password (userpass) or application credential secret.
+	region  string
+	project string // Not used for application credentials.
+}
+
+const openstackCloudsPrefix = "clouds:"
+
+// resolveOpenStackAuth returns the authentication details for a backend.
+//
+// With legacy credentials, account is the username, key is its password,
+// location holds project/region, and endpoint is the authentication URL. For
+// clouds.yaml credentials, account selects the named cloud entry and all
+// other credentials come from that entry.
+func resolveOpenStackAuth(account, key, location, endpoint string) (*openstackAuth, error) {
+	key = strings.TrimSpace(key)
+	inline := strings.HasPrefix(key, openstackCloudsPrefix)
+
+	if inline {
+		if err := checkOpenStackCloudsOptions(location, endpoint); err != nil {
+			return nil, err
+		}
+		return resolveOpenStackClouds([]byte(key), account)
+	}
+
+	if account != "" {
+		// An existing path is a clouds.yaml file, and failing to read it is
+		// an error. Anything else is a legacy password.
+		if _, err := os.Stat(key); err == nil {
+			if err := checkOpenStackCloudsOptions(location, endpoint); err != nil {
+				return nil, err
+			}
+			data, err := os.ReadFile(key)
+			if err != nil {
+				// Don't mention the key in errors, it may be a password.
+				var perr *fs.PathError
+				if errors.As(err, &perr) {
+					err = perr.Err
+				}
+				return nil, fmt.Errorf("cannot read clouds.yaml file: %v", err)
+			}
+			return resolveOpenStackClouds(data, account)
+		}
+		loc := strings.SplitN(location, "/", 2)
+		if len(loc) != 2 {
+			return nil, errors.New("cannot obtain project and region from location")
+		}
+		return &openstackAuth{
+			mode: identity.AuthUserPassV3, user: account, secret: key,
+			url: endpoint, project: loc[0], region: loc[1],
+		}, nil
+	}
+
+	if key == "" {
+		return nil, errors.New("either account and key, or a clouds.yaml key, must be set")
+	}
+	if err := checkOpenStackCloudsOptions(location, endpoint); err != nil {
+		return nil, err
+	}
+
+	data := []byte(key)
+	if !inline {
+		// Don't mention the key in errors, it may be a password.
+		var err error
+		data, err = os.ReadFile(key)
+		if err != nil {
+			var perr *fs.PathError
+			if errors.As(err, &perr) {
+				err = perr.Err
+			}
+			return nil, fmt.Errorf("account is not set, so the key must be clouds.yaml content or the path of a readable clouds.yaml file: %v", err)
+		}
+	}
+	return resolveOpenStackClouds(data, account)
+}
+
+func checkOpenStackCloudsOptions(location, endpoint string) error {
+	if location != "" {
+		return errors.New("location cannot be set when using clouds.yaml credentials, use region_name and auth.project_name")
+	}
+	if endpoint != "" {
+		return errors.New("endpoint cannot be set when using clouds.yaml credentials, use auth.auth_url")
+	}
+	return nil
+}
+
+func resolveOpenStackClouds(data []byte, account string) (*openstackAuth, error) {
+	var file openstackCloudsFile
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("cannot parse clouds.yaml credentials: %v", err)
+	}
+	if len(file.Clouds) == 0 {
+		return nil, errors.New("clouds.yaml credentials must define at least one cloud")
+	}
+	if account == "" {
+		if len(file.Clouds) > 1 {
+			return nil, fmt.Errorf("clouds.yaml credentials contain %d clouds; account is required to select one", len(file.Clouds))
+		}
+		// Exactly one entry: pick its name.
+		for name := range file.Clouds {
+			account = name
+		}
+	}
+	cloud, ok := file.Clouds[account]
+	if !ok {
+		return nil, fmt.Errorf("clouds.yaml credentials: account %q was not found", account)
+	}
+	if cloud == nil {
+		return nil, errors.New("clouds.yaml credentials: empty cloud entry")
+	}
+	if cloud.Auth.AuthURL == "" {
+		return nil, errors.New("clouds.yaml credentials: auth.auth_url is required")
+	}
+	if cloud.RegionName == "" {
+		return nil, errors.New("clouds.yaml credentials: region_name is required")
+	}
+	auth := &openstackAuth{
+		url:     cloud.Auth.AuthURL,
+		region:  cloud.RegionName,
+		project: cloud.Auth.ProjectName,
+	}
+
+	// Application credentials and user credentials are distinct and must
+	// never be mixed: the former are scoped by Keystone, the latter need a
+	// project scope.
+	switch strings.ToLower(cloud.AuthType) {
+	case "v3applicationcredential", "application_credential":
+		auth.mode = identity.AuthApplicationCredentialV3
+	case "password", "v3password":
+		auth.mode = identity.AuthUserPassV3
+	case "":
+		// Same inference as openstacksdk: application credential
+		// fields select that auth type, otherwise use a password.
+		if cloud.Auth.ApplicationCredentialID != "" || cloud.Auth.ApplicationCredentialName != "" {
+			auth.mode = identity.AuthApplicationCredentialV3
+		} else {
+			auth.mode = identity.AuthUserPassV3
+		}
+	default:
+		return nil, fmt.Errorf("clouds.yaml credentials: unsupported auth_type %q", cloud.AuthType)
+	}
+
+	switch auth.mode {
+	case identity.AuthApplicationCredentialV3:
+		if cloud.Auth.ApplicationCredentialName != "" && cloud.Auth.ApplicationCredentialID == "" {
+			return nil, errors.New("clouds.yaml credentials: application_credential_name is not supported, use application_credential_id")
+		}
+		if cloud.Auth.ApplicationCredentialID == "" || cloud.Auth.ApplicationCredentialSecret == "" {
+			return nil, errors.New("clouds.yaml credentials: application credential authentication requires application_credential_id and application_credential_secret")
+		}
+		if cloud.Auth.Username != "" || cloud.Auth.Password != "" {
+			return nil, errors.New("clouds.yaml credentials: username/password cannot be combined with application credentials")
+		}
+		auth.user = cloud.Auth.ApplicationCredentialID
+		auth.secret = cloud.Auth.ApplicationCredentialSecret
+	default:
+		if cloud.Auth.Username == "" || cloud.Auth.Password == "" {
+			return nil, errors.New("clouds.yaml credentials: password authentication requires username and password")
+		}
+		if cloud.Auth.ApplicationCredentialID != "" || cloud.Auth.ApplicationCredentialSecret != "" {
+			return nil, errors.New("clouds.yaml credentials: application credentials cannot be combined with username/password")
+		}
+		if cloud.Auth.ProjectName == "" {
+			return nil, errors.New("clouds.yaml credentials: password authentication requires auth.project_name")
+		}
+		auth.user = cloud.Auth.Username
+		auth.secret = cloud.Auth.Password
+	}
+	return auth, nil
 }

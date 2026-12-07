@@ -6,6 +6,7 @@ import (
 
 	gooseclient "github.com/go-goose/goose/v5/client"
 	"github.com/go-goose/goose/v5/glance"
+	"github.com/go-goose/goose/v5/identity"
 )
 
 var (
@@ -101,4 +102,28 @@ func OpenStackWaitServerBoot(p Provider, ctx context.Context, serverID, serverNa
 
 func NewOpenStackError(gooseError error) error {
 	return &openstackError{gooseError}
+}
+
+type OpenStackAuth struct {
+	AppCred bool
+	User    string
+	Secret  string
+	URL     string
+	Region  string
+	Project string
+}
+
+func OpenStackResolveAuth(account, key, location, endpoint string) (*OpenStackAuth, error) {
+	auth, err := resolveOpenStackAuth(account, key, location, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return &OpenStackAuth{
+		AppCred: auth.mode == identity.AuthApplicationCredentialV3,
+		User:    auth.user,
+		Secret:  auth.secret,
+		URL:     auth.url,
+		Region:  auth.region,
+		Project: auth.project,
+	}, nil
 }

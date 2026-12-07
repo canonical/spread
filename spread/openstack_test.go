@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/go-goose/goose/v5/glance"
@@ -463,4 +464,170 @@ func (s *openstackFindImageSuite) TestOpenStackWaitServerBootSSHTimeout(c *C) {
 
 	err := spread.OpenStackWaitServerBoot(s.opst, context.TODO(), "test-id", "test-server", []string{"net-1"})
 	c.Check(err, ErrorMatches, "cannot connect to server test-server: cannot ssh to the allocated instance: timeout reached")
+}
+
+const appCredClouds = `
+clouds:
+  openstack:
+    auth_type: v3applicationcredential
+    region_name: r1
+    auth:
+      auth_url: https://keystone:5000/v3
+      application_credential_id: appid
+      application_credential_secret: appsecret
+`
+
+const userPassClouds = `
+clouds:
+  openstack:
+    auth_type: password
+    region_name: r1
+    auth:
+      auth_url: https://keystone:5000/v3
+      project_name: proj
+      username: bob
+      password: hunter2
+`
+
+func (s *openstackSuite) TestResolveAuthLegacy(c *C) {
+	auth, err := spread.OpenStackResolveAuth("user", "password", "proj/r1", "https://k:5000/v3")
+	c.Assert(err, IsNil)
+	c.Check(*auth, Equals, spread.OpenStackAuth{User: "user", Secret: "password", URL: "https://k:5000/v3", Project: "proj", Region: "r1"})
+
+	_, err = spread.OpenStackResolveAuth("user", "password", "nolocation", "")
+	c.Check(err, ErrorMatches, "cannot obtain project and region from location")
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsFromFileWithAccount(c *C) {
+	path := c.MkDir() + "/clouds.yaml"
+	c.Assert(os.WriteFile(path, []byte(userPassClouds), 0600), IsNil)
+	auth, err := spread.OpenStackResolveAuth("openstack", path, "", "")
+	c.Assert(err, IsNil)
+	c.Check(auth.Secret, Equals, "hunter2")
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsFileWithAccountUnreadable(c *C) {
+	dir := c.MkDir()
+	_, err := spread.OpenStackResolveAuth("openstack", dir, "", "")
+	c.Check(err, ErrorMatches, "cannot read clouds.yaml file: .*")
+
+	if os.Getuid() != 0 {
+		path := dir + "/clouds.yaml"
+		c.Assert(os.WriteFile(path, []byte(userPassClouds), 0000), IsNil)
+		_, err = spread.OpenStackResolveAuth("openstack", path, "", "")
+		c.Check(err, ErrorMatches, "cannot read clouds.yaml file: permission denied")
+		c.Check(strings.Contains(err.Error(), path), Equals, false)
+	}
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsAppCred(c *C) {
+	auth, err := spread.OpenStackResolveAuth("", appCredClouds, "", "")
+	c.Assert(err, IsNil)
+	c.Check(*auth, Equals, spread.OpenStackAuth{
+		AppCred: true, User: "appid", Secret: "appsecret",
+		URL: "https://keystone:5000/v3", Region: "r1",
+	})
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsUserPass(c *C) {
+	auth, err := spread.OpenStackResolveAuth("", userPassClouds, "", "")
+	c.Assert(err, IsNil)
+	c.Check(*auth, Equals, spread.OpenStackAuth{
+		User: "bob", Secret: "hunter2", URL: "https://keystone:5000/v3",
+		Region: "r1", Project: "proj",
+	})
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsAccountSelectsEntry(c *C) {
+	key := `
+clouds:
+  first:
+    region_name: r1
+    auth:
+      auth_url: https://first:5000/v3
+      project_name: proj
+      username: bob
+      password: first-password
+  second:
+    region_name: r2
+    auth:
+      auth_url: https://second:5000/v3
+      project_name: proj
+      username: bob
+      password: second-password
+`
+	auth, err := spread.OpenStackResolveAuth("second", key, "", "")
+	c.Assert(err, IsNil)
+	c.Check(auth.URL, Equals, "https://second:5000/v3")
+	c.Check(auth.Region, Equals, "r2")
+	c.Check(auth.Secret, Equals, "second-password")
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsFromFile(c *C) {
+	path := c.MkDir() + "/clouds.yaml"
+	c.Assert(os.WriteFile(path, []byte("# comment\n"+appCredClouds), 0600), IsNil)
+	auth, err := spread.OpenStackResolveAuth("", path, "", "")
+	c.Assert(err, IsNil)
+	c.Check(auth.AppCred, Equals, true)
+	c.Check(auth.User, Equals, "appid")
+}
+
+func (s *openstackSuite) TestResolveAuthCloudsInferredAppCred(c *C) {
+	key := `
+clouds:
+  c:
+    region_name: r1
+    auth:
+      auth_url: https://keystone:5000/v3
+      application_credential_id: appid
+      application_credential_secret: appsecret
+`
+	auth, err := spread.OpenStackResolveAuth("", key, "", "")
+	c.Assert(err, IsNil)
+	c.Check(auth.AppCred, Equals, true)
+}
+
+func (s *openstackSuite) TestResolveAuthMissingFileDoesNotLeakKey(c *C) {
+	_, err := spread.OpenStackResolveAuth("", "s3cret-password", "", "")
+	c.Assert(err, NotNil)
+	c.Check(err, ErrorMatches, "account is not set, so the key must be.*")
+	c.Check(strings.Contains(err.Error(), "s3cret-password"), Equals, false)
+}
+
+func (s *openstackSuite) TestResolveAuthErrors(c *C) {
+	// cloud builds a one-cloud clouds.yaml with the given extra lines.
+	cloud := func(extra string) string {
+		return "clouds:\n  a:\n    region_name: r\n" + extra
+	}
+	const url = "      auth_url: https://k:5000/v3\n"
+	type test struct{ account, key, location, endpoint, err string }
+	tests := []test{
+		{key: "", err: `either account and key.*`},
+		{account: "missing", key: appCredClouds, err: `.*account "missing" was not found`},
+		{key: appCredClouds, location: "proj/r1", err: `location cannot be set.*`},
+		{key: appCredClouds, endpoint: "https://k:5000/v3", err: `endpoint cannot be set.*use auth.auth_url`},
+		{key: "clouds: [unclosed", err: `cannot parse clouds.yaml credentials.*`},
+		{key: "clouds:\n", err: `.*must define at least one cloud`},
+		{key: "clouds:\n  a: {region_name: r}\n  b: {region_name: r}\n", err: `clouds\.yaml credentials contain 2 clouds; account is required to select one`},
+		{account: "missing", key: "clouds:\n  a: {region_name: r}\n  b: {region_name: r}\n", err: `.*account "missing" was not found`},
+		{key: cloud("    auth:\n" + "      username: u\n"), err: `.*auth.auth_url is required`},
+		{key: "clouds:\n  a:\n    auth:\n" + url, err: `.*region_name is required`},
+		{key: cloud("    auth_type: v3applicationcredential\n    auth:\n" + url + "      application_credential_id: a\n"),
+			err: `.*requires application_credential_id and application_credential_secret`},
+		{key: cloud("    auth_type: v3applicationcredential\n    auth:\n" + url + "      application_credential_id: a\n      application_credential_secret: b\n      username: u\n"),
+			err: `.*cannot be combined with application credentials`},
+		{key: cloud("    auth_type: password\n    auth:\n" + url + "      username: u\n      password: p\n      project_name: x\n      application_credential_id: a\n"),
+			err: `.*cannot be combined with username/password`},
+		{key: cloud("    auth_type: password\n    auth:\n" + url + "      username: u\n"),
+			err: `.*requires username and password`},
+		{key: cloud("    auth_type: password\n    auth:\n" + url + "      username: u\n      password: p\n"),
+			err: `.*requires auth.project_name`},
+		{key: cloud("    auth_type: token\n    auth:\n" + url), err: `.*unsupported auth_type "token"`},
+		{key: cloud("    auth:\n" + url + "      application_credential_name: n\n      application_credential_secret: s\n"),
+			err: `.*application_credential_name is not supported.*`},
+	}
+	for _, t := range tests {
+		_, err := spread.OpenStackResolveAuth(t.account, t.key, t.location, t.endpoint)
+		c.Check(err, ErrorMatches, t.err, Commentf("key: %q", t.key))
+	}
 }

@@ -947,6 +947,10 @@ backends:
                     - group_external
 ```
 
+Credentials can also be provided by setting the contents or the path
+to a `clouds.yaml` file in the `key` field. The `account` field selects
+the cloud if multiple clouds are defined in the file.
+
 Images are located by first attempting to match the provided value exactly
 against the image name. If exact match exists the most recent image with
 a partially matching name will be selected.
